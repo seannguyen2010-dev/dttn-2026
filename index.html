@@ -130,7 +130,7 @@ select.filter{padding:10px 8px;border:1.5px solid #e2e8f0;border-radius:10px;fon
 <div class="header">
   <h1>ĐTTN 2026 — Thu thập thông tin hộ</h1>
   <div class="sub">
-    <span id="headerSub">Đang tải...</span>
+    <span id="headerSub">Đang tải dữ liệu...</span>
     <span class="sync-indicator offline" id="syncIndicator">
       <span class="dot"></span><span id="syncText">Chưa kết nối</span>
     </span>
@@ -157,7 +157,7 @@ select.filter{padding:10px 8px;border:1.5px solid #e2e8f0;border-radius:10px;fon
 
 <div class="stats-bar" id="statsBar"></div>
 <div class="list" id="list">
-  <div class="empty"><div class="empty-icon">⏳</div>Đang tải dữ liệu...</div>
+  <div class="empty"><div class="empty-icon">⏳</div>Đang kết nối Firebase để lấy dữ liệu...</div>
 </div>
 <button class="fab" id="fabAdd" title="Thêm hộ mới">+</button>
 
@@ -221,7 +221,7 @@ select.filter{padding:10px 8px;border:1.5px solid #e2e8f0;border-radius:10px;fon
 
 <script>
 /* ================================================================ */
-/* CẤU HÌNH FIREBASE (ĐÃ CẬP NHẬT TỪ FILE CỦA BẠN)                   */
+/* CẤU HÌNH FIREBASE                                                */
 /* ================================================================ */
 const firebaseConfig = {
   apiKey:            "AIzaSyDVv2oS3MWbJsVl4MW_XyZoadKtW2vu0hc",
@@ -241,12 +241,11 @@ try {
   if (firebaseConfig.apiKey && !firebaseConfig.apiKey.startsWith('PASTE_')) {
     firebase.initializeApp(firebaseConfig);
     db = firebase.database();
-    // Tắt Persistence để đảm bảo luôn lấy dữ liệu mới nhất từ server
     firebaseReady = true;
     console.log('✅ Firebase đã sẵn sàng');
     updateSyncIndicator('ready', 'Sẵn sàng');
   } else {
-    console.warn('⚠️ Firebase chưa cấu hình — chỉ lưu offline');
+    console.warn('⚠️ Firebase chưa cấu hình');
     updateSyncIndicator('offline', 'Offline');
   }
 } catch(err) {
@@ -263,7 +262,7 @@ function updateSyncIndicator(state, text){
 }
 
 /* ================================================================ */
-/* XỬ LÝ ĐỒNG BỘ FIREBASE (AN TOÀN - CHỐNG LỖI)                      */
+/* XỬ LÝ FIREBASE (BỎ LOCALSTORAGE)                                  */
 /* ================================================================ */
 function saveToFirebase(){
   if(!firebaseReady || !db){ toast('⚠️ Chưa kết nối Firebase!'); return; }
@@ -271,7 +270,8 @@ function saveToFirebase(){
   
   const dataToSave = JSON.parse(JSON.stringify(households));
   
-  db.ref('dttn2026_data_v3').set(dataToSave)
+  // Lưu vào node dttn2026_data
+  db.ref('dttn2026_data').set(dataToSave)
     .then(()=>{ updateSyncIndicator('synced', 'Đã đồng bộ'); })
     .catch(err=>{ 
       console.error("Lỗi lưu Firebase:", err);
@@ -285,39 +285,41 @@ function loadFromFirebase(silent){
     if(!firebaseReady || !db){ resolve(false); return; }
     if(!silent) updateSyncIndicator('syncing', 'Đang tải...');
     
-    db.ref('dttn2026_data_v3').once('value')
+    db.ref('dttn2026_data').once('value')
       .then(snap=>{
         const data = snap.val();
         
-        // NẾU FIREBASE TRỐNG -> KHÔI PHỤC TỪ LOCAL
-        if(!data || typeof data !== 'object' || Object.keys(data).length === 0){
-          console.warn('⚠️ Firebase trống, tự động đẩy dữ liệu gốc lên...');
-          loadLocalData(); 
+        // Nếu Firebase trống, hiển thị thông báo cho người dùng tự thêm
+        if(!data || Object.keys(data).length === 0){
+          households = {}; 
+          Object.keys(AREAS).forEach(code => households[code] = []);
           renderAll();
-          saveToFirebase(); // Ghi đè lên Firebase
-          updateSyncIndicator('synced', 'Đã khôi phục');
-          if(!silent) toast('✅ Đã khôi phục dữ liệu gốc');
+          updateSyncIndicator('synced', 'CSDL trống');
+          if(!silent) toast('⚠️ Firebase đang trống, hãy thêm hộ mới!');
           resolve(true); return;
         }
-        
-        // NẾU CÓ DỮ LIỆU -> GHI ĐÈ LOCAL
+
+        // Kiểm tra cấu trúc dữ liệu
         let hasData = false;
         Object.keys(AREAS).forEach(code => {
            if(data[code] && Array.isArray(data[code]) && data[code].length > 0) hasData = true;
         });
 
-        if(!hasData){
-           console.warn('⚠️ Dữ liệu Firebase rỗng hoặc sai cấu trúc. Bỏ qua.');
-           updateSyncIndicator('error', 'Lỗi cấu trúc');
-           resolve(false); return;
+        if(!hasData && Object.keys(data).length > 0){
+           // Trường hợp Firebase có dữ liệu nhưng không đúng cấu trúc mảng
+           households = data;
+        } else {
+           households = data;
         }
-
-        households = data;
-        Object.keys(AREAS).forEach(code=>{ if(!households[code] || households[code].length === 0) households[code] = parseArea(code); });
+        
+        // Đảm bảo các địa bàn luôn tồn tại trong object
+        Object.keys(AREAS).forEach(code=>{ 
+          if(!households[code] || !Array.isArray(households[code])) households[code] = []; 
+        });
         
         renderAll();
         updateSyncIndicator('synced', 'Đã tải về');
-        if(!silent) toast('✅ Đã tải dữ liệu mới nhất');
+        if(!silent) toast('✅ Đã tải dữ liệu mới nhất từ Firebase');
         resolve(true);
       })
       .catch(err=>{ 
@@ -331,27 +333,21 @@ function loadFromFirebase(silent){
 function startRealtimeListener(){
   if(!firebaseReady || !db || firebaseListenerOn) return;
   firebaseListenerOn = true;
-  db.ref('dttn2026_data_v3').on('value', snap=>{
+  db.ref('dttn2026_data').on('value', snap=>{
     const data = snap.val();
-    if(!data || Object.keys(data).length === 0) return;
+    if(!data) return;
     const newStr = JSON.stringify(data);
     if(newStr === JSON.stringify(households)) return;
     
-    let hasData = false;
-    Object.keys(AREAS).forEach(code => {
-        if(data[code] && Array.isArray(data[code]) && data[code].length > 0) hasData = true;
-    });
-    if(!hasData) return;
-
     households = data;
-    Object.keys(AREAS).forEach(code=>{ if(!households[code]) households[code] = parseArea(code); });
+    Object.keys(AREAS).forEach(code=>{ if(!households[code] || !Array.isArray(households[code])) households[code] = []; });
     renderAll();
     updateSyncIndicator('synced', 'Đã đồng bộ');
   });
 }
 
 /* ================================================================ */
-/* DỮ LIỆU GỐC & DANH MỤC                                           */
+/* DANH MỤC & CẤU TRÚC ĐỊA BÀN (KHÔNG CÓ HỘ MẪU)                    */
 /* ================================================================ */
 const CATEGORIES = {
   m2: [
@@ -373,31 +369,12 @@ const CATEGORIES = {
   ]
 };
 
+// Chỉ giữ lại thông tin địa bàn, xóa bỏ mảng data hộ mẫu
 const AREAS = {
-  "001": { name: "Thôn Kạch Lớn 1", short: "Kạch Lớn 1", data: [
-    "0001|A Hổ|5|2|1", "0002|A Đế|4|2|1", "0003|Y Ngrăn (Y Ngren)|1|1|1", "0004|A Hà|4||1",
-    "0005|Y Nâu|3|2|1", "0006|A Thoại|5|1|1", "0007|Y Nấu|4|2|1", "0008|A Độ|2|1|1",
-    "0009|Y Ơn|4||1", "0010|A Nhá|2|1|1", "0011|A Nân|2||1", "0012|Y Xuyên|3||1",
-    "0013|Y Thảo|2|1|1", "0014|A Nhất|2|1|1", "0015|A Blim|3||1"
-  ]},
-  "002": { name: "Thôn Kạch Lớn 2", short: "Kạch Lớn 2", data: [
-    "0001|A Lơng|3|2|1", "0002|A Lên|4|2|1", "0003|Y Xuân|2|1|1", "0004|A Linh|2|1|1",
-    "0005|A Vông|2|1|1", "0006|A Veng|2|1|1", "0007|Y Khám|4|2|1", "0008|Y Liêu|2|1|1",
-    "0009|A Lum|3|1|1", "0010|A Val|2|1|1", "0011|A Đinh|3|1|1", "0012|A Klé|3||1",
-    "0013|Y Dúp|5||1", "0014|Y Phi|7|2|1", "0015|Y Vuôn|2||1", "0016|Y Ngrơn|3|3|1"
-  ]},
-  "003": { name: "Thôn Kạch Nhỏ", short: "Kạch Nhỏ", data: [
-    "0001|Y CHEO|3|3|1", "0002|Y Thông|1|1|1", "0003|A Noan|3|2|1", "0004|A Rắc|5|1|1",
-    "0005|A Nhác|7|2|1", "0006|Y Khám|2|1|1", "0007|A Nhuôn|3|1|1", "0008|Y Như|2|1|1",
-    "0009|A Loa|1||1", "0010|A Nên|4|3|1", "0011|Y Nhinh|4|1|1", "0012|A Nhi (Y Dương)|4|2|1",
-    "0013|A Vôn (Y Hoa)|2|2|1", "0014|Y Nao|4|1|1", "0015|A Hlát (Nối)|2|1|1", "0016|Trần Xuân Hừng|5|2|1"
-  ]},
-  "005": { name: "Thôn Năng Lớn 2", short: "Năng Lớn 2", data: [
-    "0001|A Bông|3|2|1", "0002|A Lê Kiêu|3|1|1", "0003|A Toàng|4|2|1", "0004|A Cuông|2||1",
-    "0005|Y Gon|2|2|1", "0006|A Phái|3||1", "0007|Y Brếu|5|1|1", "0008|A Tắt|3||1",
-    "0009|Y GHÉ|2|1|1", "0010|A Tun|1||1", "0011|Y Phôn|2|1|1", "0012|A Brế|1||1",
-    "0013|A Chiết|3||1", "0014|A Thế|4|1|1", "0015|A Nía|4|1|1", "0016|A Pha|3||1"
-  ]}
+  "001": { name: "Thôn Kạch Lớn 1", short: "Kạch Lớn 1" },
+  "002": { name: "Thôn Kạch Lớn 2", short: "Kạch Lớn 2" },
+  "003": { name: "Thôn Kạch Nhỏ", short: "Kạch Nhỏ" },
+  "005": { name: "Thôn Năng Lớn 2", short: "Năng Lớn 2" }
 };
 
 /* ================================================================ */
@@ -414,11 +391,10 @@ function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, c=>({'&':'&amp;
 function num(v){ const n = parseFloat(v); return isNaN(n)?0:n; }
 function fmt(n){ return (Math.round(n)||0).toLocaleString('vi-VN'); }
 
-function parseArea(code){
-  return AREAS[code].data.map(line=>{
-    const [stt,name,total,female,status] = line.split('|');
-    return { stt, name, total: parseInt(total)||0, female: parseInt(female)||0, status: parseInt(status)||1, note:'' };
-  });
+// Khởi tạo object households rỗng
+function initHouseholds(){
+  households = {};
+  Object.keys(AREAS).forEach(code => households[code] = []);
 }
 
 function defaultSurvey(){
@@ -497,13 +473,6 @@ function calcTotals(h){
 function surveyIsDone(h){
   if(!h.survey || !h.survey.m0) return false;
   return num(h.survey.m0.actualMembers) > 0 && calcTotals(h).total > 0;
-}
-
-function loadLocalData(){
-  households = {};
-  Object.keys(AREAS).forEach(code=>{
-    households[code] = parseArea(code);
-  });
 }
 
 function toast(msg){
@@ -1090,14 +1059,16 @@ document.getElementById('selClearBtn').onclick = clearSelection;
 window.addEventListener('online', ()=>{ if(firebaseReady) updateSyncIndicator('ready', 'Sẵn sàng'); });
 window.addEventListener('offline', ()=>{ updateSyncIndicator('offline', 'Mất mạng'); });
 
-// Khởi tạo: Tải Local Data trước, sau đó tải từ Firebase đè lên
-loadLocalData();
-renderAll();
+// KHỞI TẠO: Bắt đầu với màn hình trống, đợi Firebase tải về
+initHouseholds();
+renderAll(); 
 
 if (firebaseReady) {
   loadFromFirebase(false).then(success => {
     if (success) startRealtimeListener();
-  }).catch(() => {});
+  });
+} else {
+  toast('⚠️ Không thể kết nối Firebase!');
 }
 </script>
 </body>
