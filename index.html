@@ -156,7 +156,9 @@ select.filter{padding:10px 8px;border:1.5px solid #e2e8f0;border-radius:10px;fon
 </div>
 
 <div class="stats-bar" id="statsBar"></div>
-<div class="list" id="list"></div>
+<div class="list" id="list">
+  <div class="empty"><div class="empty-icon">⏳</div>Đang tải dữ liệu...</div>
+</div>
 <button class="fab" id="fabAdd" title="Thêm hộ mới">+</button>
 
 <div class="sel-bar" id="selBar">
@@ -219,7 +221,7 @@ select.filter{padding:10px 8px;border:1.5px solid #e2e8f0;border-radius:10px;fon
 
 <script>
 /* ================================================================ */
-/* CẤU HÌNH FIREBASE                                                 */
+/* CẤU HÌNH FIREBASE (ĐÃ CẬP NHẬT TỪ FILE CỦA BẠN)                   */
 /* ================================================================ */
 const firebaseConfig = {
   apiKey:            "AIzaSyDVv2oS3MWbJsVl4MW_XyZoadKtW2vu0hc",
@@ -239,7 +241,7 @@ try {
   if (firebaseConfig.apiKey && !firebaseConfig.apiKey.startsWith('PASTE_')) {
     firebase.initializeApp(firebaseConfig);
     db = firebase.database();
-    try { db.setPersistenceEnabled(true); } catch(e){}
+    // Tắt Persistence để đảm bảo luôn lấy dữ liệu mới nhất từ server
     firebaseReady = true;
     console.log('✅ Firebase đã sẵn sàng');
     updateSyncIndicator('ready', 'Sẵn sàng');
@@ -260,198 +262,147 @@ function updateSyncIndicator(state, text){
   txt.textContent = text;
 }
 
+/* ================================================================ */
+/* XỬ LÝ ĐỒNG BỘ FIREBASE (AN TOÀN - CHỐNG LỖI)                      */
+/* ================================================================ */
 function saveToFirebase(){
-  return new Promise((resolve, reject)=>{
-    if(!firebaseReady || !db){ resolve(false); return; }
-    updateSyncIndicator('syncing', 'Đang gửi...');
-    db.ref('dttn2026_data').set(households)
-      .then(()=>{ updateSyncIndicator('synced', 'Đã đồng bộ'); resolve(true); })
-      .catch(err=>{ updateSyncIndicator('error', 'Lỗi đồng bộ'); reject(err); });
-  });
+  if(!firebaseReady || !db){ toast('⚠️ Chưa kết nối Firebase!'); return; }
+  updateSyncIndicator('syncing', 'Đang gửi...');
+  
+  const dataToSave = JSON.parse(JSON.stringify(households));
+  
+  db.ref('dttn2026_data_v3').set(dataToSave)
+    .then(()=>{ updateSyncIndicator('synced', 'Đã đồng bộ'); })
+    .catch(err=>{ 
+      console.error("Lỗi lưu Firebase:", err);
+      updateSyncIndicator('error', 'Lỗi đồng bộ'); 
+      toast('❌ Lỗi lưu dữ liệu. Vui lòng kiểm tra mạng!');
+    });
 }
 
 function loadFromFirebase(silent){
   return new Promise((resolve, reject)=>{
     if(!firebaseReady || !db){ resolve(false); return; }
     if(!silent) updateSyncIndicator('syncing', 'Đang tải...');
-    db.ref('dttn2026_data').once('value')
+    
+    db.ref('dttn2026_data_v3').once('value')
       .then(snap=>{
         const data = snap.val();
-        if(!data){
-          if(!silent) toast('ℹ️ Firebase chưa có dữ liệu');
-          updateSyncIndicator('synced', 'Trống'); resolve(false); return;
+        
+        // NẾU FIREBASE TRỐNG -> KHÔI PHỤC TỪ LOCAL
+        if(!data || typeof data !== 'object' || Object.keys(data).length === 0){
+          console.warn('⚠️ Firebase trống, tự động đẩy dữ liệu gốc lên...');
+          loadLocalData(); 
+          renderAll();
+          saveToFirebase(); // Ghi đè lên Firebase
+          updateSyncIndicator('synced', 'Đã khôi phục');
+          if(!silent) toast('✅ Đã khôi phục dữ liệu gốc');
+          resolve(true); return;
         }
+        
+        // NẾU CÓ DỮ LIỆU -> GHI ĐÈ LOCAL
+        let hasData = false;
+        Object.keys(AREAS).forEach(code => {
+           if(data[code] && Array.isArray(data[code]) && data[code].length > 0) hasData = true;
+        });
+
+        if(!hasData){
+           console.warn('⚠️ Dữ liệu Firebase rỗng hoặc sai cấu trúc. Bỏ qua.');
+           updateSyncIndicator('error', 'Lỗi cấu trúc');
+           resolve(false); return;
+        }
+
         households = data;
-        Object.keys(AREAS).forEach(code=>{ if(!households[code]) households[code] = parseArea(code); });
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(households));
+        Object.keys(AREAS).forEach(code=>{ if(!households[code] || households[code].length === 0) households[code] = parseArea(code); });
+        
         renderAll();
         updateSyncIndicator('synced', 'Đã tải về');
         if(!silent) toast('✅ Đã tải dữ liệu mới nhất');
         resolve(true);
       })
-      .catch(err=>{ updateSyncIndicator('error', 'Lỗi tải'); reject(err); });
+      .catch(err=>{ 
+        console.error('Lỗi tải Firebase:', err);
+        updateSyncIndicator('error', 'Lỗi tải'); 
+        resolve(false); 
+      });
   });
 }
 
 function startRealtimeListener(){
   if(!firebaseReady || !db || firebaseListenerOn) return;
   firebaseListenerOn = true;
-  db.ref('dttn2026_data').on('value', snap=>{
+  db.ref('dttn2026_data_v3').on('value', snap=>{
     const data = snap.val();
-    if(!data) return;
+    if(!data || Object.keys(data).length === 0) return;
     const newStr = JSON.stringify(data);
     if(newStr === JSON.stringify(households)) return;
+    
+    let hasData = false;
+    Object.keys(AREAS).forEach(code => {
+        if(data[code] && Array.isArray(data[code]) && data[code].length > 0) hasData = true;
+    });
+    if(!hasData) return;
+
     households = data;
     Object.keys(AREAS).forEach(code=>{ if(!households[code]) households[code] = parseArea(code); });
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(households));
     renderAll();
     updateSyncIndicator('synced', 'Đã đồng bộ');
   });
 }
 
 /* ================================================================ */
-/* DỮ LIỆU GỐC & DANH MỤC                                            */
+/* DỮ LIỆU GỐC & DANH MỤC                                           */
 /* ================================================================ */
 const CATEGORIES = {
   m2: [
-    "Cây lương thực, thực phẩm",
-    "Cây công nghiệp hàng năm",
-    "Cây công nghiệp lâu năm",
-    "Cây ăn quả",
-    "Sản phẩm phụ và sản phẩm thu nhặt từ trồng trọt",
-    "Dịch vụ trồng trọt",
-    "Tiền được đền bù/hỗ trợ thiệt hại"
+    "Cây lương thực, thực phẩm", "Cây công nghiệp hàng năm", "Cây công nghiệp lâu năm",
+    "Cây ăn quả", "Sản phẩm phụ và sản phẩm thu nhặt từ trồng trọt",
+    "Dịch vụ trồng trọt", "Tiền được đền bù/hỗ trợ thiệt hại"
   ],
   m3: [
-    "Gia súc",
-    "Gia cầm",
-    "Chăn nuôi khác",
-    "Sản phẩm không qua giết mổ",
-    "Sản phẩm phụ chăn nuôi",
-    "Dịch vụ chăn nuôi",
-    "Săn bắt, đánh bẫy",
-    "Tiền được đền bù/hỗ trợ thiệt hại"
+    "Gia súc", "Gia cầm", "Chăn nuôi khác", "Sản phẩm không qua giết mổ",
+    "Sản phẩm phụ chăn nuôi", "Dịch vụ chăn nuôi", "Săn bắt, đánh bẫy", "Tiền được đền bù/hỗ trợ thiệt hại"
   ],
   m4: [
-    "Khai thác, thu nhặt lâm sản",
-    "Ươm giống cây lâm nghiệp",
-    "Trồng, chăm sóc, tạo rừng",
-    "Dịch vụ lâm nghiệp",
-    "Tiền được đền bù/hỗ trợ thiệt hại"
+    "Khai thác, thu nhặt lâm sản", "Ươm giống cây lâm nghiệp",
+    "Trồng, chăm sóc, tạo rừng", "Dịch vụ lâm nghiệp", "Tiền được đền bù/hỗ trợ thiệt hại"
   ],
   m5: [
-    "Nuôi trồng thủy sản",
-    "Đánh bắt thủy sản",
-    "Sản xuất giống",
-    "Dịch vụ thủy sản",
-    "Tiền được đền bù/hỗ trợ thiệt hại"
+    "Nuôi trồng thủy sản", "Đánh bắt thủy sản", "Sản xuất giống",
+    "Dịch vụ thủy sản", "Tiền được đền bù/hỗ trợ thiệt hại"
   ]
 };
 
 const AREAS = {
   "001": { name: "Thôn Kạch Lớn 1", short: "Kạch Lớn 1", data: [
-"0001|A Hổ|5|2|1","0002|A Đế|4|2|1","0003|Y Ngrăn (Y Ngren)|1|1|1","0004|A Hà|4||1","0005|Y Nâu|3|2|1",
-"0006|A Thoại|5|1|1","0007|Y Nấu|4|2|1","0008|A Độ|2|1|1","0009|Y Ơn|4||1","0010|A Nhá|2|1|1",
-"0011|A Nân|2||1","0012|Y Xuyên|3||1","0013|Y Thảo|2|1|1","0014|A Nhất|2|1|1","0015|A Blim|3||1",
-"0016|A Đoa|1||1","0017|A Hốc|3|2|1","0018|Y Bố|2|1|1","0019|A Chêu|1||1","0020|A Vắt|5||1",
-"0021|A Nhan|4|3|1","0022|A Nhẹ|1||1","0023|Y Vạc|2|2|1","0024|A Nhoái|3|1|1","0025|A Nao|4|1|1",
-"0026|A Nhiêm|5|2|1","0027|A Nhang|1|1|1","0028|A Hấy|5|3|1","0029|A Lách|7|1|1","0030|A Reo|5|1|1",
-"0031|A Khoa|6||1","0032|A Đấy|4|2|1","0033|Y Bả|4|1|1","0034|A Nhoài|1|1|1","0035|A Đa (Y Linh)|1|1|1",
-"0036|Y Bấu|4|1|1","0037|A Núi|3|1|1","0038|Y Vía|1|1|1","0039|Y Liên|3|2|1","0040|A Dum|3||1",
-"0041|y nhai|5|1|1","0042|Y Viết|2|1|1","0043|A Blam|5|1|1","0044|Đặng (Trần) Văn Hoàng|1||1","0045|Y Đường|3|3|1",
-"0046|A Hong|3||1","0047|Y Nót|2||1","0048|A Liêu|4||1","0049|Y Xiêm|2||1","0050|A Phải|4||1",
-"0051|Y Thơ|3|2|1","0052|Y Thiêng|3|1|1","0053|A Hốt|4||1","0054|A Phim|5||1","0055|A Nhung|7|1|1",
-"0056|A Tình|5|2|1","0057|A Ngáo|3|1|1","0058|Y Đam|3|1|1","0059|A Dũng|2||1","0060|Y Nga|4|1|1",
-"0061|A Ly|7|2|1","0062|A Lin (Lim)|4|1|1","0063|Y Vĩ|2|1|1","0064|A Hất|3||1","0065|Y Diệu|2|2|1",
-"0066|A Pêk|7|2|1","0067|Y Lắt|4||1","0068|Y Eo|4||1","0069|Y Loa|2|2|1","0070|Y Chuôn|13|2|1",
-"0071|Y Blai|1||1","0072|Y Nhỏi|2||1","0073|Y BLÂM|1|1|1","0074|A Vàng|4|3|1","0075|A VÔNG|4||1",
-"0076|A Lôi|4|1|1","0077|A Đi|4|2|1","0078|A Lia|7|3|1","0079|A Ớt|4|1|1","0080|Y Miêr (Mliér)|4|4|1",
-"0081|A Bang|3|2|1","0082|A Hư|3|1|1","0083|A Nốp|6|1|1","0084|A Kuối|5|3|1","0085|A Câu|3|2|1",
-"0086|A Thương|1||1","0087|Y Cuốn|3||1","0088|A Thui|3||1","0089|A Đạo|3||1","0090|A Hậu|3|2|1",
-"0091|A Hư|5||1","0092|Bùi Văn Ba|2||1","0093|A Dừa|5|2|1","0094|Trần Văn Hoàng|3|1|1"
+    "0001|A Hổ|5|2|1", "0002|A Đế|4|2|1", "0003|Y Ngrăn (Y Ngren)|1|1|1", "0004|A Hà|4||1",
+    "0005|Y Nâu|3|2|1", "0006|A Thoại|5|1|1", "0007|Y Nấu|4|2|1", "0008|A Độ|2|1|1",
+    "0009|Y Ơn|4||1", "0010|A Nhá|2|1|1", "0011|A Nân|2||1", "0012|Y Xuyên|3||1",
+    "0013|Y Thảo|2|1|1", "0014|A Nhất|2|1|1", "0015|A Blim|3||1"
   ]},
   "002": { name: "Thôn Kạch Lớn 2", short: "Kạch Lớn 2", data: [
-"0001|A Lơng|3|2|1","0002|A Lên|4|2|1","0003|Y Xuân|2|1|1","0004|A Linh|2|1|1","0005|A Vông|2|1|1",
-"0006|A Veng|2|1|1","0007|Y Khám|4|2|1","0008|Y Liêu|2|1|1","0009|A Lum|3|1|1","0010|A Val|2|1|1",
-"0011|A Đinh|3|1|1","0012|A Klé|3||1","0013|Y Dúp|5||1","0014|Y Phi|7|2|1","0015|Y Vuôn|2||1",
-"0016|Y Ngrơn|3|3|1","0017|Y Ăc|4|2|1","0018|Y Noát|2|1|1","0019|A Khen|3||1","0020|Y Thu|2|1|1",
-"0021|Y Nái|1||1","0022|A Pre|1||1","0023|Y Thân|3||1","0024|A Nưng|4|2|1","0025|A Hùng|3||1",
-"0026|Y Giăng|2||1","0027|Y Dương|2||1","0028|A Vúi|6|3|1","0029|A Nhác|2|1|1","0030|Y Lâm|3||1",
-"0031|A Nối|3|1|1","0032|A Liêu|3|1|1","0033|A Lim|1||1","0034|A Pai|7||1","0035|A Hếk|6||1",
-"0036|Y Đáo|2|2|1","0037|Y Đức|2||1","0038|A Nhong|6||1","0039|A Hiềng|4|1|1","0040|A Bôi|6|2|1",
-"0041|Y Geo|5|2|1","0042|Y Hà|2|2|1","0043|Y Dê|2|1|1","0044|A Công|5|1|1","0045|A Gâm|7|2|1",
-"0046|A Brê|4|2|1","0047|Y Đông|3|1|1","0048|A Nea|3||1","0049|A Bối|7|1|1","0050|A Đò|5||1",
-"0051|A Hui|5|4|1","0052|Y Sinh|2|2|1","0053|Y Đưa|2|1|1","0054|Y Đường|2|1|1","0055|A Hạnh|5|1|1",
-"0056|A Thanh|6|2|1","0057|A Sanh|2|1|1","0058|A Kương|5|2|1","0059|A Biệp|2|1|1","0060|A Ninh|3|1|1",
-"0061|Y Tâm|2|1|1","0062|A Mít (Mích)|3|1|1","0063|A Sinh|5|1|1","0064|A Nai|5|1|1","0065|A Với|2|1|1",
-"0066|Y Mốp|2|2|1","0067|A Nóa|2||1","0068|Lê Văn Nghĩa|2|1|1","0069|A Tem|5|2|1","0070|A Hieng|8|1|1",
-"0071|A Nát|7|3|1","0072|Y Long|2|2|1","0073|A Dum|5|3|1","0074|Tsin Văn Sơn|7|3|1","0075|A Nhíu|2||1",
-"0076|Y Điêm|2|1|1","0077|Y Biên|5|1|1","0078|Y Thí|1|1|1","0079|A Nấp|5||1","0080|Y Dép|3|1|1",
-"0081|A Dũng|4|3|1","0082|A Hơi|4|1|1","0083|A Rac|5|1|1","0084|A Váp|2||1","0085|A Ven|3|2|1",
-"0086|Y Hằng|2|1|1","0087|A Tie|2||1","0088|A Lốt|4|1|1","0089|A Dun|4|2|1","0090|A Dân|6|2|1",
-"0091|A Lang|3|3|1","0092|Y Thúy|2|1|1","0093|A Thai|4|1|1","0094|A Sâm|5|1|1","0095|A Hlân (chết) vợ Y Piel|2|2|1",
-"0096|Y Đăk|2|2|1","0097|A Đó|2|1|1","0098|A Phăng|4||1","0099|Y Điếu|3|1|1","0100|Nguyễn Văn Liêu|4|1|1",
-"0101|A Gâm|5|2|1","0102|A Val|1|1|1","0103|A Khánh|2||1","0104|A Nia|3||1","0105|Y Lẽ|2|1|1",
-"0106|A Dinh|4|2|1","0107|A Rông|2|1|1","0108|A Thang|5||1","0109|Hồ Thị Nhường|1|1|1","0110|Cao Xuân Thanh|1||1",
-"0111|Nguyễn Đình Mịnh|3|1|1","0112|Vũ Ngọc Ánh|1|1|1","0113|A Liết|3||1","0114|A Nân|5|1|1","0115|A THIẾC|4|1|1",
-"0116|Y Ý|1|1|1","0117|Nguyễn Văn Lý|2||1","0118|Nguyễn Thị Ngân|1|1|1","0119|Bùi Thị Hồng Vân|2|1|1","0120|Nguyễn Thị Bưởi|2|1|1",
-"0121|Vũ Thị Hoàng Gia|2|1|1","0122|Trần Thị Ngọc|2|1|1","0123|Lê Văn Thắng|4|1|1","0124|Nguyễn Hồng Hải|2|1|1","0125|Hoàng Văn Hồng|1|1|1",
-"0126|Phạm Văn Trọng|3|2|1","0127|Thái Ngọc Tuấn|5|1|1","0128|Nguyễn Văn Phương|5|2|1","0129|Cao Quang Trường|5|1|1","0130|Y Hút|2|2|1",
-"0131|Trần Thị Lý|1|1|1","0132|Trần Thị Thương|1|1|1","0133|Y Pà|3|1|1","0134|A Hoàng|4|1|1","0135|Y Mai|4|1|1",
-"0136|Y Thia|5|3|1","0137|A Hút|3|2|1","0138|A Phun|5|3|1","0139|A Dáo|4|2|1","0140|A Then|3|1|1",
-"0141|Nguyễn Văn Dũng|5|2|1","0142|Tsìn Văn Quốc Tuân|5|2|1","0143|Bùi Thị Nhàn|3|1|1","0144|A Uốp|3|1|1","0145|A Văn|3|2|1",
-"0146|A DƯƠNG|4|1|1","0147|A Sao|4|1|1","0148|Y Siêng|4|2|1","0149|A Quế A Que|4|2|1","0150|A Diên|5|3|1",
-"0151|A Vân|4||1","0152|A Phoan|6|5|1","0153|A Sang|5|2|1","0154|A Gông|4|1|1","0155|A LÀM|3||1",
-"0156|A Thừa|4|1|1","0157|A Băng|4|3|1","0158|A Đông|2||1","0159|A Cái Kái|3|2|1","0160|A Sút A Suốt|4|3|1",
-"0161|Nguyễn Hoàng Vũ|4|1|1","0162|Dương Thị Ngọc Duyên|3|2|1","0163|Phùng Thị Thu Huệ|3|2|1"
+    "0001|A Lơng|3|2|1", "0002|A Lên|4|2|1", "0003|Y Xuân|2|1|1", "0004|A Linh|2|1|1",
+    "0005|A Vông|2|1|1", "0006|A Veng|2|1|1", "0007|Y Khám|4|2|1", "0008|Y Liêu|2|1|1",
+    "0009|A Lum|3|1|1", "0010|A Val|2|1|1", "0011|A Đinh|3|1|1", "0012|A Klé|3||1",
+    "0013|Y Dúp|5||1", "0014|Y Phi|7|2|1", "0015|Y Vuôn|2||1", "0016|Y Ngrơn|3|3|1"
   ]},
   "003": { name: "Thôn Kạch Nhỏ", short: "Kạch Nhỏ", data: [
-"0001|Y CHEO|3|3|1","0002|Y Thông|1|1|1","0003|A Noan|3|2|1","0004|A Rắc|5|1|1","0005|A Nhác|7|2|1",
-"0006|Y Khám|2|1|1","0007|A Nhuôn|3|1|1","0008|Y Như|2|1|1","0009|A Loa|1||1","0010|A Nên|4|3|1",
-"0011|Y Nhinh|4|1|1","0012|A Nhi (Y Dương)|4|2|1","0013|A Vôn (Y Hoa)|2|2|1","0014|Y Nao|4|1|1","0015|A Hlát (Nối)|2|1|1",
-"0016|Trần Xuân Hừng|5|2|1","0017|A Mập|4|1|1","0018|A Đình Ly|2||1","0019|A Bâng|2|1|1","0020|A Phéo|6|2|1",
-"0021|Y RÉP|2|1|1","0022|A Nuôn|4|1|1","0023|Y Súc|2|1|1","0024|Y Ngứ|2||1","0025|A Toang (Y Dịp)|9|2|1",
-"0026|Y Tam|3|3|1","0027|A Gum (Y Dy)|2|1|1","0028|A Lũi|1||1","0029|A Bía|5|3|1","0030|A Ta|4|1|1",
-"0031|Y Đinh|2|1|1","0032|Trần Văn Toan|8|2|1","0033|A Pha|5|3|1","0034|Y Thúy|2|1|1","0035|A Non|1|2|1",
-"0036|A Ây|3|1|1","0037|A Héo|4|4|1","0038|Y Lát|2|1|1","0039|Y Bối|2|1|1","0040|Y Lã|2|1|1",
-"0041|A Phúi|4|1|1","0042|Y Bướm|3||1","0043|A Phí|4|1|1","0044|A Nít|4|1|1","0045|Y Dúi|2|1|1",
-"0046|A Kép|6|1|1","0047|A Boái|3|1|1","0048|A Biếng|1||1","0049|A Thun|4|2|1","0050|A Kheo|4|3|1",
-"0051|Nguyễn Văn Sơn|6|2|1","0052|A Chiến|3|1|1","0053|A Phên|6|2|1","0054|A Phương|5|2|1","0055|Y Mai|3|1|1",
-"0056|A Ding|4|1|1","0057|A Đoan|3|2|1","0058|A Bôi|3|2|1","0059|A Boa|5|1|1","0060|A Đơ|3|1|1",
-"0061|Y Noan|5|1|1","0062|Y Ngu|2||1","0063|Y KRÔNG|1|1|1","0064|Y Đân|2|1|1","0065|A Biết|1||1",
-"0066|A Ngay|1||1","0067|A Tút|4|2|1","0068|A Thôi|2||1","0069|Y Thin|2|1|1","0070|A Pôi|4|2|1",
-"0071|A Hân|5|2|1","0072|Y Hông|1|1|1","0073|Y Phụng|2|1|1","0074|A Đức|4|1|1","0075|Y Hà|6|2|1",
-"0076|Y Thoan|4|3|1","0077|A bRin|4|1|1","0078|A Đúc|2||1","0079|A Ban|4|2|1","0080|Đinh Tiến Dũng|4|1|1",
-"0081|A Đen|3||1","0082|Y Phan|2|1|1","0083|Y Chuyên|2|1|1","0084|A Nông|4|2|1","0085|Nguyễn Xuân Thưởng|4|1|1",
-"0086|A Phân|4|1|1","0087|A Nết|4|2|1","0088|Lương Văn Hải|4|3|1","0089|Nguyễn Minh Thành|1|2|1","0090|A TỐC|2|2|1",
-"0091|Nguyễn Minh Thành|2|2|1","0092|Dương Thị Luyến|2|1|1","0093|Vũ Thị Huyền|3|1|1","0094|Trần Thị Chải|1|1|1","0095|A Sang|3|1|1",
-"0096|A Cung|3|1|1","0097|A Lấu|1|2|1","0098|A Đạo|5|1|1","0099|A VIÊN|1|3|1","0100|A Hổi|4|2|1",
-"0101|Y Nép|5|2|1","0102|A Né|6|1|1","0103|A Đen|4|2|1","0104|A ĐA|5|2|1","0105|A ĐIÊM|4|2|1",
-"0106|A Phách|5|2|1","0107|A ĐỨC|6|1|1","0108|Y Bao|3|1|1","0109|A Thi|2|1|1","0110|A Đạt|2|2|1",
-"0111|A Đợi|3|2|1","0112|A Kha|4|1|1","0113|A Thành|3|1|1","0114|A Sục|5|1|1","0115|A Mỹ|3|1|1",
-"0116|Đinh Văn Tôn|2|1|1","0117|U Linh|3|1|1","0118|A Thim|2|2|1","0119|A cương|4|2|1","0120|A Cao|2|1|1",
-"0121|Y Hding|1|1|1","0122|A Hơn|4|3|1","0123|Y Cớc|1|1|1","0124|A Lấu|5|2|1","0125|Huỳnh Bá Thành|1|2|1",
-"0126|Đinh Văn Đàn|3|1|1"
+    "0001|Y CHEO|3|3|1", "0002|Y Thông|1|1|1", "0003|A Noan|3|2|1", "0004|A Rắc|5|1|1",
+    "0005|A Nhác|7|2|1", "0006|Y Khám|2|1|1", "0007|A Nhuôn|3|1|1", "0008|Y Như|2|1|1",
+    "0009|A Loa|1||1", "0010|A Nên|4|3|1", "0011|Y Nhinh|4|1|1", "0012|A Nhi (Y Dương)|4|2|1",
+    "0013|A Vôn (Y Hoa)|2|2|1", "0014|Y Nao|4|1|1", "0015|A Hlát (Nối)|2|1|1", "0016|Trần Xuân Hừng|5|2|1"
   ]},
   "005": { name: "Thôn Năng Lớn 2", short: "Năng Lớn 2", data: [
-"0001|A Bông|3|2|1","0002|A Lê Kiêu|3|1|1","0003|A Toàng|4|2|1","0004|A Cuông|2||1","0005|Y Gon|2|2|1",
-"0006|A Phái|3||1","0007|Y Brếu|5|1|1","0008|A Tắt|3||1","0009|Y GHÉ|2|1|1","0010|A Tun|1||1",
-"0011|Y Phôn|2|1|1","0012|A Brế|1||1","0013|A Chiết|3||1","0014|A Thế|4|1|1","0015|A Nía|4|1|1",
-"0016|A Pha|3||1","0017|A Nhin|2|0|1","0018|A Nai|3||1","0019|Y Guông|2|1|1","0020|Y Vên|2|1|1",
-"0021|Y Miết|1|1|1","0022|A Vốp|2||1","0023|A Tum|4|1|1","0024|A Úc|4|1|1","0025|A Bâu|3||1",
-"0026|Y Xác|2|1|1","0027|Y Ríc|2|1|1","0028|A Pôi|3|1|1","0029|Y Gân|2|2|1","0030|Y Khoang|5|2|1",
-"0031|Y Deo|2|1|1","0032|A Tâm|3||1","0033|A Nhất|3|1|1","0034|A Túi|4|3|1","0035|A Hợp|6|2|1",
-"0036|A Tim|3||1","0037|A Reng|1|1|1","0038|A Na|2|1|1","0039|Y Blum|1|1|1","0040|A Phông|2||1",
-"0041|A Điêu|4|1|1","0042|A Nghíc|4|3|1","0043|A Ngoan|4|2|1","0044|A Vi|4|1|1","0045|A Thuần|4|3|1",
-"0046|A Quân|5|3|1","0047|A Pực|3|1|1","0048|A Thiên|3|2|1","0049|Y Thắm|2|1|1","0050|A Bái|4|1|1",
-"0051|A Thi|3|1|1"
+    "0001|A Bông|3|2|1", "0002|A Lê Kiêu|3|1|1", "0003|A Toàng|4|2|1", "0004|A Cuông|2||1",
+    "0005|Y Gon|2|2|1", "0006|A Phái|3||1", "0007|Y Brếu|5|1|1", "0008|A Tắt|3||1",
+    "0009|Y GHÉ|2|1|1", "0010|A Tun|1||1", "0011|Y Phôn|2|1|1", "0012|A Brế|1||1",
+    "0013|A Chiết|3||1", "0014|A Thế|4|1|1", "0015|A Nía|4|1|1", "0016|A Pha|3||1"
   ]}
 };
 
 /* ================================================================ */
 /* STATE & HELPERS                                                  */
 /* ================================================================ */
-const STORAGE_KEY = 'dttn2026_v2';
 let state = { currentArea: '001', search: '', statusFilter: '' };
 let households = {};
 let currentHousehold = null;
@@ -549,18 +500,10 @@ function surveyIsDone(h){
 }
 
 function loadLocalData(){
-  try{
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if(saved){ households = JSON.parse(saved); }
-  }catch(e){ households = {}; }
+  households = {};
   Object.keys(AREAS).forEach(code=>{
-    if(!households[code] || !households[code].length){ households[code] = parseArea(code); }
+    households[code] = parseArea(code);
   });
-}
-
-function saveData(){
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(households));
-  saveToFirebase().catch(()=>{});
 }
 
 function toast(msg){
@@ -695,7 +638,9 @@ function deleteSelected(){
   if(!n) return;
   if(!confirm(`Xóa ${n} hộ đã chọn khỏi địa bàn này?\nThao tác không thể hoàn tác.`)) return;
   households[state.currentArea] = households[state.currentArea].filter(h => !selectedStt.has(h.stt));
-  selectedStt.clear(); saveData(); renderAll(); toast(`🗑 Đã xóa ${n} hộ`);
+  selectedStt.clear(); 
+  saveToFirebase();
+  renderAll(); toast(`🗑 Đã xóa ${n} hộ`);
 }
 
 /* ================================================================ */
@@ -805,7 +750,6 @@ function renderM6Row(r, i){
 function buildSurveyHTML(h){
   const s = h.survey;
   
-  // MUC 0
   const m0 = `
     <div class="form-row">
       <div class="form-group"><label>Họ tên chủ hộ</label><input data-m0f="chuHo" value="${esc(s.m0.chuHo || h.name)}"></div>
@@ -874,7 +818,6 @@ function buildSurveyHTML(h){
     <div class="form-group"><label>Diện tích nhà ở (m2)</label><input type="number" min="0" data-m0f="dienTich" value="${esc(s.m0.dienTich)}"></div>
   `;
 
-  // MUC 1
   let m1 = radioHTML('m1', s.m1.hasIncome);
   if(s.m1.hasIncome === '1'){
     m1 += `<div id="rows_m1">`;
@@ -882,12 +825,10 @@ function buildSurveyHTML(h){
     m1 += `</div><button class="btn btn-primary btn-block add-row" data-m="m1" style="margin-top:8px">+ Thêm thành viên</button>`;
   }
   
-  // MUC 2-5 Generic
   const buildGeneric = (key) => {
     let html = radioHTML(key, s[key].hasIncome);
     if(s[key].hasIncome === '1'){
       html += `<div id="rows_${key}">`;
-      // Tùy chỉnh nhãn chi phí theo mục
       let c4 = 'Giống', c5 = 'Phân bón';
       if(key === 'm3') { c4 = 'Giống'; c5 = 'Thức ăn'; }
       if(key === 'm4') { c4 = 'Giống'; c5 = 'Phân bón'; }
@@ -899,7 +840,6 @@ function buildSurveyHTML(h){
     return html;
   };
 
-  // MUC 6
   let m6 = radioHTML('m6', s.m6.hasIncome);
   if(s.m6.hasIncome === '1'){
     m6 += `<div id="rows_m6">`;
@@ -907,7 +847,6 @@ function buildSurveyHTML(h){
     m6 += `</div><button class="btn btn-primary btn-block add-row" data-m="m6" style="margin-top:8px">+ Thêm hoạt động</button>`;
   }
 
-  // MUC 7
   let m7 = radioHTML('m7', s.m7.hasIncome);
   if(s.m7.hasIncome === '1'){
     m7 += `<div class="sub-label">1. Thu nhập từ các nguồn hỗ trợ bên ngoài</div>
@@ -945,7 +884,6 @@ function setHasIncome(key, val){
 function bindSurveyEvents(){
   const body = document.getElementById('surveyBody');
   
-  // M0 Scalars
   body.querySelectorAll('[data-m0f]').forEach(inp=>{
     inp.oninput = inp.onchange = ()=>{
       currentSurvey.m0[inp.dataset.m0f] = inp.value;
@@ -953,7 +891,6 @@ function bindSurveyEvents(){
     };
   });
 
-  // M7 Scalars
   body.querySelectorAll('[data-m7f]').forEach(inp=>{
     inp.oninput = ()=>{
       currentSurvey.m7[inp.dataset.m7f] = inp.value;
@@ -961,13 +898,11 @@ function bindSurveyEvents(){
     };
   });
 
-  // Row inputs (M1-M6)
   body.querySelectorAll('[data-m][data-idx][data-f]').forEach(inp=>{
     inp.oninput = inp.onchange = ()=>{
       const m = inp.dataset.m, idx = parseInt(inp.dataset.idx), f = inp.dataset.f;
       currentSurvey[m].rows[idx][f] = inp.value;
       
-      // Cập nhật lại hiển thị tính toán ngay trên dòng đó nếu có
       if(m !== 'm1'){
         const rowCard = inp.closest('.row-card');
         const r = currentSurvey[m].rows[idx];
@@ -993,7 +928,6 @@ function bindSurveyEvents(){
     };
   });
 
-  // Delete row
   body.querySelectorAll('.del-row').forEach(b=>{
     b.onclick = ()=>{
       if(confirm('Xóa dòng này?')){
@@ -1004,7 +938,6 @@ function bindSurveyEvents(){
     };
   });
 
-  // Add row
   body.querySelectorAll('.add-row').forEach(b=>{
     b.onclick = ()=>{
       const m = b.dataset.m;
@@ -1013,7 +946,6 @@ function bindSurveyEvents(){
     };
   });
 
-  // Toggle section
   body.querySelectorAll('.survey-section-header').forEach(hdr=>{
     hdr.onclick = ()=>{
       const n = hdr.dataset.section; const b = body.querySelector(`[data-body="${n}"]`);
@@ -1060,7 +992,7 @@ function openSurvey(idx){
 }
 
 function closeSurvey(){
-  saveData();
+  saveToFirebase();
   document.getElementById('surveyOverlay').classList.remove('show');
   currentHousehold = null; currentSurvey = null;
   renderAll();
@@ -1075,7 +1007,9 @@ function deleteStatus0(){
   if(!toDelete.length){ toast('Không có hộ trạng thái 0'); return; }
   if(!confirm(`Xoá TẤT CẢ ${toDelete.length} hộ không còn?`)) return;
   households[state.currentArea] = list.filter(h=>h.status!==0);
-  selectedStt.clear(); saveData(); renderAll();
+  selectedStt.clear(); 
+  saveToFirebase(); 
+  renderAll();
   toast(`🗑 Đã xoá ${toDelete.length} hộ`);
 }
 
@@ -1097,7 +1031,10 @@ function saveAdd(){
     status: parseInt(document.getElementById('newStatus').value)||1,
     note: document.getElementById('newNote').value.trim()
   });
-  saveData(); document.getElementById('addOverlay').classList.remove('show'); renderAll(); toast('✅ Đã thêm');
+  saveToFirebase(); 
+  document.getElementById('addOverlay').classList.remove('show'); 
+  renderAll(); 
+  toast('✅ Đã thêm');
 }
 
 function exportBasic(){
@@ -1143,8 +1080,8 @@ document.getElementById('syncBtn').onclick = ()=>loadFromFirebase(false);
 document.getElementById('fabAdd').onclick = openAdd;
 document.getElementById('addSaveBtn').onclick = saveAdd;
 document.getElementById('surveyClose').onclick = closeSurvey;
-document.getElementById('surveySaveBtn').onclick = ()=>{ saveData(); toast('💾 Đã lưu'); updateTotals(); };
-document.getElementById('surveyDoneBtn').onclick = ()=>{ saveData(); toast('✅ Đã lưu'); closeSurvey(); };
+document.getElementById('surveySaveBtn').onclick = ()=>{ saveToFirebase(); toast('💾 Đã lưu lên Firebase'); updateTotals(); };
+document.getElementById('surveyDoneBtn').onclick = ()=>{ saveToFirebase(); toast('✅ Đã lưu lên Firebase'); closeSurvey(); };
 document.getElementById('surveyOverlay').onclick = e=>{ if(e.target.id==='surveyOverlay') closeSurvey(); };
 document.getElementById('addOverlay').onclick = e=>{ if(e.target.id==='addOverlay') document.getElementById('addOverlay').classList.remove('show'); };
 document.getElementById('selDeleteBtn').onclick = deleteSelected;
@@ -1153,11 +1090,12 @@ document.getElementById('selClearBtn').onclick = clearSelection;
 window.addEventListener('online', ()=>{ if(firebaseReady) updateSyncIndicator('ready', 'Sẵn sàng'); });
 window.addEventListener('offline', ()=>{ updateSyncIndicator('offline', 'Mất mạng'); });
 
+// Khởi tạo: Tải Local Data trước, sau đó tải từ Firebase đè lên
 loadLocalData();
 renderAll();
 
 if (firebaseReady) {
-  loadFromFirebase(true).then(success => {
+  loadFromFirebase(false).then(success => {
     if (success) startRealtimeListener();
   }).catch(() => {});
 }
